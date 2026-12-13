@@ -293,13 +293,28 @@ const testDL = async (dl) =>
 
                 // While we're here, we'll set the walkUpTheTree variable if the
                 // Primary Key is 01 or 414.
-                if (gs1Array.GS1["01"] !== undefined) {
-                    let url = dl.substring(0,dl.indexOf(gs1Array.GS1["01"]) + 14)
-                    // console.log(`here with testing basic walk up for ${url}`);
-                    await runTest(basicWalkUpTheTree(`${url}/10/KL8G`));
-                } else if (gs1Array.GS1["414"] !== undefined) {
-                    let url = dl.substring(0,dl.indexOf(gs1Array.GS1["414"]) + 13);
-                    await runTest(basicWalkUpTheTree(`${url}/254/KL8G`));
+                // Section 2.1: for each supported primary key, all its key qualifiers SHALL be
+                // supported. We try every qualifier path the GS1 Digital Link URI syntax defines
+                // for the primary key under test, with values the resolver cannot know.
+                for (const ai of Object.keys(walkUpQualifierPaths)) {
+                    if (gs1Array.GS1[ai] !== undefined) {
+                        const keyPath = `/${ai}/${gs1Array.GS1[ai]}`;
+                        const url = dl.substring(0, dl.indexOf(keyPath) + keyPath.length);
+                        for (const qualifierPath of walkUpQualifierPaths[ai]) {
+                            await runTest(basicWalkUpTheTree(url, qualifierPath));
+                        }
+                        if ((ai === '01') || (ai === '414')) {
+                            await runTest(unknownPrimaryKey(dl, ai, gs1Array.GS1[ai], gs1dlt));
+                        }
+                    }
+                }
+                for (const ai of Object.keys(gs1Array.GS1)) {
+                    if (checkDigitKeys.includes(ai)) {
+                        primaryKeyUnderTest = ai;
+                        await runTest(wrongCheckDigit(dl, ai, gs1Array.GS1[ai]));
+                    } else if (otherPrimaryKeys.includes(ai)) {
+                        primaryKeyUnderTest = ai;
+                    }
                 }
                 recordResult(validDL);
             }
@@ -327,6 +342,7 @@ const testDL = async (dl) =>
         await runTest(testQuery(dl));
         await runTest(linkTypeIslinkset(dl, true));
         await runTest(ltWithAcceptHeader(dl, true))
+        await runTest(acceptJsonGivesLinkset(dl));
         await runTest(fetchAndValidateTheLinkset(dl));
         //await runTest(linksetJsonldHeaderTest(dl));
         await runTest(testFor404(dl));
@@ -400,6 +416,7 @@ const rdFileCheck = async (domain) =>
             {
                 rdFile.msg = 'Resolver description file found with at least minimum required data and is valid against the official GS1 schema';
                 rdFile.status = 'pass';
+                supportedKeyCheck(data);
             }
             else if (response.ok)
             {
@@ -418,6 +435,26 @@ const rdFileCheck = async (domain) =>
         return rdFile.status;
     }
     
+
+const supportedKeyCheck = (data) =>
+{
+    // Section 2.1 and section 3: the list of supported primary keys SHALL be declared in the
+    // Resolver Description File. The primary key of the URI under test is evidently supported,
+    // so it must be in the list.
+    let supportedKey = Object.create(resultProps);
+    supportedKey.id = 'supportedKey';
+    supportedKey.test = 'The list of supported primary keys SHALL be declared in the Resolver Description File (sections 2.1 and 3)';
+    if (primaryKeyUnderTest === undefined) {
+        supportedKey.status = 'warn';
+        supportedKey.msg = 'Could not determine the primary key of the GS1 Digital Link URI under test';
+    } else if (Array.isArray(data.supportedPrimaryKeys) && (data.supportedPrimaryKeys.includes(primaryKeyUnderTest) || data.supportedPrimaryKeys.includes('all'))) {
+        supportedKey.status = 'pass';
+        supportedKey.msg = `Primary key ${primaryKeyUnderTest} is declared in supportedPrimaryKeys`;
+    } else {
+        supportedKey.msg = `The resolver answers for primary key ${primaryKeyUnderTest}, but supportedPrimaryKeys (${JSON.stringify(data.supportedPrimaryKeys)}) does not declare it`;
+    }
+    recordResult(supportedKey);
+}
 
   const checkHttpVersion = (domain) =>
     {
@@ -580,17 +617,33 @@ const trailingSlashCheck = (dl) =>
 }
 
 
-const basicWalkUpTheTree = (modifiedDL) =>
+// Qualifier paths per primary key, following the key qualifier rules of the GS1 Digital
+// Link URI syntax. The values are arbitrary and should be unknown to any resolver.
+// Primary keys that end in a check digit, and the other primary keys (GS1 General
+// Specifications). Used to find the primary key under test.
+const checkDigitKeys = ['00', '01', '253', '255', '414', '417', '402', '8017', '8018'];
+const otherPrimaryKeys = ['401', '8003', '8004', '8006', '8010', '8013', '7240'];
+let primaryKeyUnderTest;
+
+const walkUpQualifierPaths = {
+    '01':   ['/22/KL8G', '/10/KL8G', '/21/KL8G', '/10/KL8G/21/KL8G', '/22/KL8G/10/KL8G/21/KL8G'],
+    '8006': ['/22/KL8G', '/10/KL8G', '/21/KL8G', '/10/KL8G/21/KL8G'],
+    '8010': ['/8011/123456'],
+    '414':  ['/254/KL8G'],
+    '8017': ['/8019/1234'],
+    '8018': ['/8019/1234']
+};
+
+const basicWalkUpTheTree = (keyURL, qualifierPath) =>
 {
-    // This is called if the primary key can have a qualifier: a GTIN with a batch etc. or
-    // a 414 GLN with a 254 extension. We check that the resolver walks up the tree 
-    // and returns a response. We won't worry what that response is at this point. 
-    // Just checking it doesn't give a 404 because the implementation doesn't bother
-    // to walk up the tree.
+    const modifiedDL = keyURL + qualifierPath;
+    // Called for each qualifier path defined for the primary key under test. We check that
+    // the resolver walks up the tree and answers with a redirect or a direct response,
+    // without worrying what that response is at this point.
     let basicWalkUp = Object.create(resultProps);
-    basicWalkUp.id = 'basicWalkUp';
-    basicWalkUp.test = 'For each supported primary key, a resolver SHALL support all its key qualifiers.';
-    basicWalkUp.msg = 'Resolver does not handle unknown value for a valid key qualifier';
+    basicWalkUp.id = 'basicWalkUp' + qualifierPath.replace(/[^0-9]/g, '_');
+    basicWalkUp.test = `For each supported primary key, a resolver SHALL support all its key qualifiers (section 2.1). Tested with ${qualifierPath}`;
+    basicWalkUp.msg = `Resolver does not handle unknown values for the key qualifier path ${qualifierPath}`;
     recordResult(basicWalkUp);
     basicWalkUp.url = testUri + '?test=getAllHeaders&testVal=' + encodeURIComponent(modifiedDL);
     // console.log(`Testing ${basicWalkUp.url}`);
@@ -598,15 +651,93 @@ const basicWalkUpTheTree = (modifiedDL) =>
     {
         let httpResponseCode = data.result['httpCode']
         // console.log(`We have a response code of ${data.result['0']}`);
-        if (httpResponseCode !== 404) {
-            basicWalkUp.msg = 'Resolver handles unknown qualifers by walking up the tree';
+        // A redirect or a direct answer shows that the resolver walked up the tree.
+        // 404 means it did not; 400 means it rejected a valid URI; 5xx is an error.
+        if ((httpResponseCode >= 200) && (httpResponseCode < 400)) {
+            basicWalkUp.msg = `Resolver handles unknown values for ${qualifierPath} by walking up the tree (HTTP ${httpResponseCode})`;
             basicWalkUp.status = 'pass';
+        } else {
+            basicWalkUp.msg = `Resolver answered ${modifiedDL} with HTTP ${httpResponseCode} instead of walking up the tree`;
         }
         recordResult(basicWalkUp);
     }
     return basicWalkUp;
 }
 
+
+
+const wrongCheckDigit = (dl, ai, key) =>
+{
+    // Section 2.4 and the conformance statement: a resolver SHALL syntactically validate the
+    // request URI and report errors with 400. A wrong check digit is a syntax error under the
+    // GS1 Digital Link URI syntax, so it must not be treated like an unknown entity (404) or
+    // be redirected.
+    let checkDigit400 = Object.create(resultProps);
+    checkDigit400.id = 'checkDigit400';
+    checkDigit400.test = 'SHALL extract and syntactically validate the URI and report errors with an HTTP response code of 400: wrong check digit (section 2.4)';
+    checkDigit400.msg = 'A GS1 Digital Link URI with a wrong check digit was not reported with 400';
+    recordResult(checkDigit400);
+
+    const lastDigit = parseInt(key.charAt(key.length - 1), 10);
+    const wrongKey = key.substring(0, key.length - 1) + ((lastDigit + 1) % 10);
+    const wrongDL = dl.substring(0, dl.indexOf(`/${ai}/${key}`)) + `/${ai}/${wrongKey}`;
+    checkDigit400.url = testUri + '?test=getAllHeaders&testVal=' + encodeURIComponent(wrongDL);
+    checkDigit400.process = async (data) =>
+    {
+        const httpResponseCode = data.result['httpCode'];
+        if (httpResponseCode === 400) {
+            checkDigit400.status = 'pass';
+            checkDigit400.msg = `${wrongDL} (wrong check digit) correctly reported with 400`;
+        } else {
+            checkDigit400.msg = `${wrongDL} (wrong check digit) answered with HTTP ${httpResponseCode} instead of 400`;
+        }
+        recordResult(checkDigit400);
+    }
+    return checkDigit400;
+}
+
+const unknownPrimaryKey = (dl, ai, key, gs1dlt) =>
+{
+    // Section 2.4.1: if the resolver holds no information about the entity identified by
+    // a syntactically valid GS1 Digital Link URI, it SHALL return a 404 Not Found response.
+    // We build such a URI by keeping the first digits of the given key (so that it most
+    // likely falls under the same company prefix), replacing the remaining digits with 9s
+    // and recalculating the check digit. Qualifiers and the query string are dropped.
+    // A resolver that hands the whole prefix on to another resolver may redirect instead,
+    // as long as it says so with the gs1:handledBy link type (section 2.8).
+    let unknownKey = Object.create(resultProps);
+    unknownKey.id = 'unknownKey';
+    unknownKey.test = 'If the resolver has no information about the entity identified by a syntactically valid GS1 Digital Link URI, it SHALL return a 404 Not Found response (section 2.4.1).';
+    unknownKey.msg = 'A syntactically valid GS1 Digital Link URI for an unknown entity was not answered with 404 Not Found';
+    recordResult(unknownKey);
+
+    const keep = (ai === '01') ? 8 : 7;
+    let body = key.substring(0, keep).padEnd(key.length - 1, '9');
+    if (body === key.substring(0, key.length - 1)) {
+        body = body.substring(0, body.length - 1) + '8';
+    }
+    const unknownValue = body + gs1dlt.calculateCheckDigit(ai, body + '0');
+    const unknownDL = dl.substring(0, dl.indexOf(`/${ai}/${key}`)) + `/${ai}/${unknownValue}`;
+    unknownKey.url = testUri + '?test=getAllHeaders&testVal=' + encodeURIComponent(unknownDL);
+
+    unknownKey.process = async (data) =>
+    {
+        const httpResponseCode = data.result['httpCode'];
+        const linkHeader = data.result['Link'] || data.result['link'] || '';
+        if (httpResponseCode === 404) {
+            unknownKey.status = 'pass';
+            unknownKey.msg = `Unknown entity ${unknownDL} correctly answered with 404 Not Found`;
+        } else if ((httpResponseCode >= 300) && (httpResponseCode < 400) && (linkHeader.indexOf('handledBy') > -1)) {
+            unknownKey.status = 'pass';
+            unknownKey.msg = `Unknown entity ${unknownDL} handed on to another resolver, annotated with gs1:handledBy`;
+        } else {
+            const location = data.result['location'] || data.result['Location'];
+            unknownKey.msg = `Unknown entity ${unknownDL} answered with HTTP ${httpResponseCode}` + (location ? ` and a redirect to ${location}` : '') + ' instead of 404 Not Found';
+        }
+        recordResult(unknownKey);
+    }
+    return unknownKey;
+}
 
 
 // Need to do lots of tests with the linkset
@@ -626,7 +757,7 @@ const basicWalkUpTheTree = (modifiedDL) =>
 // Test for multiple links with exactly the same metadata - which should return a 300
 
 
-const linkTypeIslinkset = (dl, firstRun) =>
+const linkTypeIslinkset = (dl, firstRun, redirectedFrom) =>
 {
     // Check that setting linkType to linkset does not redirect or cause an error
     let ltLinksetNoRedirect = Object.create(resultProps);
@@ -641,14 +772,21 @@ const linkTypeIslinkset = (dl, firstRun) =>
         {
             // console.log(`What came back was ${data.result['httpCode']}`);
             if (data.result['httpCode'] === 200) {
-                ltLinksetNoRedirect.status = 'pass';
-                ltLinksetNoRedirect.msg = 'No redirect with linkType set to linkset';
                 linksetGetMethods['linkset'] = true; // Record that this method worked for when we want to get the linkset
+                if (redirectedFrom) {
+                    // Section 2.9: on a request for the linkset the resolver SHALL NOT redirect.
+                    // We followed the redirect only so that the remaining tests can run.
+                    ltLinksetNoRedirect.msg = `The linkset was only returned after a redirect from ${redirectedFrom} to ${dl}. Section 2.9: on a request for the linkset the resolver SHALL NOT redirect the query`;
+                } else {
+                    ltLinksetNoRedirect.status = 'pass';
+                    ltLinksetNoRedirect.msg = 'No redirect with linkType set to linkset';
+                }
                 recordResult(ltLinksetNoRedirect);
             } else if ((firstRun) && ((data.result['location'] !== undefined) || (data.result['Location'] !== undefined))) {
                 // This happens if we ask for a DL URI with a qualifier (like a batch or serial)
-                // And resolver redirects to the 'root' identifier. This is perfectly OK but we 
-                // need to make a second query to get the linkset
+                // and the resolver redirects to the 'root' identifier. Section 2.9 forbids this
+                // (SHALL NOT redirect). We still follow the redirect so that the linkset can be
+                // tested, and the second query records the failure.
                 // Start by looking for a location header (case-insensitive)
 
                 let ltLocation = (data.result['location'] !== undefined) ? data.result['location'] : data.result['Location'];
@@ -657,7 +795,7 @@ const linkTypeIslinkset = (dl, firstRun) =>
                     // of our original dl
                     // console.log(`Here with a location of ${ltLocation}`)
                     linksetGetMethods['location'] = ltLocation;
-                    await runTest(linkTypeIslinkset(ltLocation, false)); 
+                    await runTest(linkTypeIslinkset(ltLocation, false, dl)); 
                     // Calls itself with the new (shorter) URL. 
                     // Setting the firstRun flag to false stops it calling itself more than once
                 }
@@ -670,13 +808,13 @@ const linkTypeIslinkset = (dl, firstRun) =>
         return ltLinksetNoRedirect;
 }
 
-const linkTypeIsAll = (dl, firstRun) =>
+const linkTypeIsAll = (dl, firstRun, redirectedFrom) =>
     {
         // If linkType=linkset didn't work, we'll try this
         // The code is almost the same as when checking linkType=linkset 
         let ltAllNoRedirect = Object.create(resultProps);
         ltAllNoRedirect.id = 'ltAllNoRedirect';
-        ltAllNoRedirect.test = 'On receiving a request for the linkset, by setting the linkType paramter to all, the resolver SHALL NOT redirect the query and SHALL return the linkset. ';
+        ltAllNoRedirect.test = 'On receiving a request for the linkset, by setting the linkType parameter to all, the resolver SHALL NOT redirect the query and SHALL return the linkset. ';
         ltAllNoRedirect.msg = 'Setting linkType to all resulted in a redirect or an error';
         recordResult(ltAllNoRedirect);
             
@@ -685,9 +823,13 @@ const linkTypeIsAll = (dl, firstRun) =>
         ltAllNoRedirect.process = async (data) =>
             {
                 if (data.result['httpCode'] === 200) {
-                    ltAllNoRedirect.status = 'warn';
-                    ltAllNoRedirect.msg = 'Using linkType set to all was deprecated in GS1-Conformant resolver 1.0.0 (Feb 2024) in favour of linkType=linkset';
-                    linksetGetMethods['all'] = true;; // Record that this method worked for when we want to get the linkset
+                    linksetGetMethods['all'] = true; // Record that this method worked for when we want to get the linkset
+                    if (redirectedFrom) {
+                        ltAllNoRedirect.msg = `The linkset was only returned after a redirect from ${redirectedFrom} to ${dl}. Section 2.9: on a request for the linkset the resolver SHALL NOT redirect the query`;
+                    } else {
+                        ltAllNoRedirect.status = 'warn';
+                        ltAllNoRedirect.msg = 'Using linkType set to all was deprecated in GS1-Conformant resolver 1.0.0 (Feb 2024) in favour of linkType=linkset';
+                    }
                     recordResult(ltAllNoRedirect);
                 } else if ((firstRun) && ((data.result['location'] !== undefined) || (data.result['Location'] !== undefined))) {
                     let ltLocation = (data.result['location'] !== undefined) ? data.result['location'] : data.result['Location'];
@@ -696,7 +838,7 @@ const linkTypeIsAll = (dl, firstRun) =>
                         // of our original dl
                         // console.log(`Here with a location of ${ltLocation}`)
                         linksetGetMethods['location'] = ltLocation;
-                        await runTest(ltAllNoRedirect(ltLocation, false)); 
+                        await runTest(linkTypeIsAll(ltLocation, false, dl)); 
                         // Calls itself with the new (shorter) URL. 
                         // Setting the firstRun flag to false stops it calling itself more than once
                     }
@@ -705,7 +847,7 @@ const linkTypeIsAll = (dl, firstRun) =>
         return ltAllNoRedirect;
     }
 
-const ltWithAcceptHeader = (dl, firstRun) =>
+const ltWithAcceptHeader = (dl, firstRun, redirectedFrom) =>
     {
         // This version of the same code used to try and get the linkset by setting
         // the HTTP Accept header to application/linkset+json
@@ -716,14 +858,18 @@ const ltWithAcceptHeader = (dl, firstRun) =>
         ltAcceptHeader.msg = 'Setting HTTP Accept header to application/linkset+json resulted in a redirect or an error';
         recordResult(ltAcceptHeader);
         // Note use of getLinksetHeaders in the query to the tester.php service
-        ltAcceptHeader.url = testUri + '?test=getLinksetHeaders&testVal=' + encodeURIComponent(stripQueryStringFromURL(dl) + '?linkType=all');
+        ltAcceptHeader.url = testUri + '?test=getLinksetHeaders&testVal=' + encodeURIComponent(stripQueryStringFromURL(dl));
         // console.log(`Testing ${ltAcceptHeader.url}`)
         ltAcceptHeader.process = async (data) =>
             {
                 if (data.result['httpCode'] === 200) {
-                    ltAcceptHeader.status = 'pass';
-                    ltAcceptHeader.msg = 'Setting HTTP Accept header to application/linkset+json did not result in a redirect';
                     linksetGetMethods['accept'] = true; // Record that this method worked for when we want to get the linkset
+                    if (redirectedFrom) {
+                        ltAcceptHeader.msg = `The linkset was only returned after a redirect from ${redirectedFrom} to ${dl}. Section 2.9: on a request for the linkset the resolver SHALL NOT redirect the query`;
+                    } else {
+                        ltAcceptHeader.status = 'pass';
+                        ltAcceptHeader.msg = 'Setting HTTP Accept header to application/linkset+json did not result in a redirect';
+                    }
                     recordResult(ltAcceptHeader);
                 } else if ((firstRun) && ((data.result['location'] !== undefined) || (data.result['Location'] !== undefined))) {
                     let ltLocation = (data.result['location'] !== undefined) ? data.result['location'] : data.result['Location'];
@@ -731,7 +877,7 @@ const ltWithAcceptHeader = (dl, firstRun) =>
                         // Meaning that the URI we were redirected to is a less-granular version
                         // of our original dl
                         linksetGetMethods['location'] = ltLocation;
-                        await runTest(ltWithAcceptHeader(ltLocation, false)); 
+                        await runTest(ltWithAcceptHeader(ltLocation, false, dl)); 
                         // Calls itself with the new (shorter) URL. 
                         // Setting the firstRun flag to false stops it calling itself more than once
                     }
@@ -740,6 +886,32 @@ const ltWithAcceptHeader = (dl, firstRun) =>
         return ltAcceptHeader;
     }
 
+
+const acceptJsonGivesLinkset = (dl) =>
+    {
+        // Section 2.10: it is RECOMMENDED that the identical response is returned if the
+        // HTTP Accept header is application/json as when it is application/linkset+json.
+        // A RECOMMENDED feature, so the most we report is a warning.
+        let acceptJson = Object.create(resultProps);
+        acceptJson.id = 'acceptJson';
+        acceptJson.test = 'It is RECOMMENDED that the identical response is returned if the HTTP Accept header is application/json (section 2.10).';
+        acceptJson.msg = 'Setting the HTTP Accept header to application/json did not return the linkset';
+        acceptJson.status = 'warn';
+        recordResult(acceptJson);
+        acceptJson.url = testUri + '?test=getAllHeaders&mediaType=' + encodeURIComponent('application/json') + '&testVal=' + encodeURIComponent(stripQueryStringFromURL(dl));
+        acceptJson.process = async (data) =>
+            {
+                const contentType = data.result['content-type'] || data.result['Content-Type'] || '';
+                if ((data.result['httpCode'] === 200) && (contentType.indexOf('json') > -1)) {
+                    acceptJson.status = 'pass';
+                    acceptJson.msg = `Setting the HTTP Accept header to application/json returned ${contentType} without a redirect`;
+                } else if (data.result['httpCode'] !== 200) {
+                    acceptJson.msg = `Setting the HTTP Accept header to application/json resulted in HTTP ${data.result['httpCode']} rather than the linkset`;
+                }
+                recordResult(acceptJson);
+            }
+        return acceptJson;
+    }
 
 const fetchAndValidateTheLinkset = (dl) =>
     {
@@ -1106,6 +1278,8 @@ const linksetTests = async (dl, linksetObject) => {
 
     // We need to keep track of the link types found and processed
     let linkTypesAvailable = [];
+    // A GS1 link type with a single link, used to test requests that give the link type as a full URI
+    let fullIriCandidate;
 
     // We know there should be a default link so we can set that object up outside
     // of the loop
@@ -1179,6 +1353,9 @@ const linksetTests = async (dl, linksetObject) => {
                                 } else {
                                     // console.log(`Link type of ${currentLinkType} should redirect to ${workingLinksetObject.linkset[i][currentLinkType][0].href}`)
                                     await runTest(testSingleLinkObject(dl, currentLinkType, workingLinksetObject.linkset[i][currentLinkType][0].href));
+                                    if ((fullIriCandidate === undefined) && (currentLinkType.indexOf('gs1:') === 0)) {
+                                        fullIriCandidate = {linkType: currentLinkType, href: workingLinksetObject.linkset[i][currentLinkType][0].href};
+                                    }
                                 }
                             } else if (workingLinksetObject.linkset[i][currentLinkType].length > 1) {
                                 // Here we have more than one link object for a given link type
@@ -1239,6 +1416,10 @@ const linksetTests = async (dl, linksetObject) => {
         currentDL = currentDL.substring(0, currentDL.lastIndexOf('/'));
         pathElements.pop(); pathElements.pop();
     }
+    if (fullIriCandidate !== undefined) {
+        await runTest(testFullUriLinkType(dl, fullIriCandidate.linkType, fullIriCandidate.href));
+    }
+    linksetStructureTests(dl, workingLinksetObject);
     // console.log(`I have my link Types which are ${linkTypesAvailable}`)
     // Before we finish this marathon, let's just check that all the link types
     // that we have found are in the GS1 set
@@ -1326,6 +1507,144 @@ const testDefaultLink = (dl, targetURL) => {
     return defaultTarget;
 }
 
+
+const testFullUriLinkType = (dl, linkType, targetURL) => {
+    // Section 2.14: link types in the gs1: namespace are identified by URIs in
+    // https://ref.gs1.org/voc/ ; gs1: is only a compact form of these. A request that gives
+    // the link type as the full URI must be handled like one that gives the CURIE.
+    const fullUri = 'https://ref.gs1.org/voc/' + linkType.substring(4);
+    let fullUriLinkType = Object.create(resultProps);
+    fullUriLinkType.id = 'fullUriLinkType';
+    fullUriLinkType.test = 'GS1 link types SHALL be recognised when the linkType parameter gives them as a full URI in the https://ref.gs1.org/voc/ namespace (sections 2.6.2 and 2.14)';
+    fullUriLinkType.msg = `Requesting linkType=${fullUri} did not redirect to ${targetURL}`;
+    fullUriLinkType.url = testUri + '?test=getAllHeaders&testVal=' + encodeURIComponent(stripQueryStringFromURL(dl) + '?linkType=' + encodeURIComponent(fullUri));
+    recordResult(fullUriLinkType);
+    fullUriLinkType.process = async (data) => {
+        const location = data.result.Location ?? data.result.location;
+        const httpResponseCode = data.result['httpCode'];
+        if (location && (stripQueryStringFromURL(location) === stripQueryStringFromURL(targetURL))) {
+            fullUriLinkType.status = 'pass';
+            fullUriLinkType.msg = `Resolver redirects to ${targetURL} for linkType=${fullUri}`;
+        } else {
+            fullUriLinkType.msg = `Requesting linkType=${fullUri} gave HTTP ${httpResponseCode}` + (location ? ` and a redirect to ${location}` : '') + `, while ${linkType} redirects to ${targetURL}`;
+        }
+        recordResult(fullUriLinkType);
+    }
+    return fullUriLinkType;
+}
+
+// Top-level media types registered with IANA (https://www.iana.org/assignments/media-types/)
+const ianaTopLevelTypes = ['application', 'audio', 'example', 'font', 'haptics', 'image', 'message', 'model', 'multipart', 'text', 'video'];
+// BCP 47 language tag, syntax only (RFC 5646 section 2.1, without grandfathered tags)
+const bcp47RegEx = /^(([a-z]{2,3}(-[a-z]{3}){0,3})|[a-z]{4,8})(-[a-z]{4})?(-([a-z]{2}|[0-9]{3}))?(-([a-z0-9]{5,8}|[0-9][a-z0-9]{3}))*(-[0-9a-wy-z](-[a-z0-9]{2,8})+)*(-x(-[a-z0-9]{1,8})+)?$|^x(-[a-z0-9]{1,8})+$/i;
+
+const linksetStructureTests = (dl, workingLinksetObject) => {
+    // Checks on the content of the linkset that the conformance statement requires, beyond
+    // what the JSON schema can express. workingLinksetObject has gs1: link types.
+    const requestURI = stripQueryStringFromURL(dl).replace(/\/$/, '');
+    const anchors = workingLinksetObject.linkset.map(entry => entry.anchor);
+
+    // Section 2.9 and the conformance statement: the request URI is the subject of the facts
+    // presented, and the links of each level up to the primary key are included.
+    let anchorForRequest = Object.create(resultProps);
+    anchorForRequest.id = 'anchorForRequest';
+    anchorForRequest.test = 'The linkset SHALL include the links associated with each level up to the primary key; the URI used as the subject of facts presented SHALL be the (uncompressed) request URI (sections 2.9, 2.10)';
+    const UriElements = dl.match(RabinRegEx);
+    const pathElements = UriElements[10].split('/');
+    const primaryKeyURI = requestURI.substring(0, requestURI.indexOf(UriElements[10])) + pathElements.slice(0, 3).join('/');
+    if (requestURI === primaryKeyURI) {
+        anchorForRequest.status = anchors.includes(requestURI) ? 'pass' : 'fail';
+        anchorForRequest.msg = anchors.includes(requestURI) ? `The linkset has ${requestURI} as anchor` : `No anchor in the linkset matches the request URI ${requestURI}; anchors found: ${anchors.join(', ')}`;
+    } else if (anchors.includes(requestURI)) {
+        anchorForRequest.status = 'pass';
+        anchorForRequest.msg = `The linkset has the request URI ${requestURI} as anchor` + (anchors.includes(primaryKeyURI) ? ` and the links of ${primaryKeyURI}` : '');
+    } else {
+        // Links set only at the primary key level may be inherited, but they are then
+        // presented as facts about the primary key, not about the request URI. Links whose
+        // target is personalised to the request URI make that mismatch visible.
+        const qualifierPath = requestURI.substring(primaryKeyURI.length);
+        const templated = workingLinksetObject.linkset.some(entry => (entry.anchor !== requestURI) &&
+            Object.keys(entry).some(k => Array.isArray(entry[k]) && entry[k].some(lo => lo && typeof lo.href === 'string' && lo.href.indexOf(qualifierPath) > -1)));
+        anchorForRequest.status = templated ? 'fail' : 'warn';
+        anchorForRequest.msg = templated
+            ? `The linkset has no anchor for the request URI ${requestURI}, but links under ${anchors.join(', ')} point to targets specific to ${qualifierPath}, so facts about the request URI are presented as facts about another subject`
+            : `The linkset has no anchor for the request URI ${requestURI}; links are only presented for ${anchors.join(', ')}`;
+    }
+    recordResult(anchorForRequest);
+
+    let defaultLinkAttributes = Object.create(resultProps);
+    defaultLinkAttributes.id = 'defaultLinkAttributes';
+    defaultLinkAttributes.test = 'The default link SHALL include a title, but SHALL NOT include other attributes (section 2.5.8)';
+    defaultLinkAttributes.status = 'pass';
+    defaultLinkAttributes.msg = 'The default link has a title and no optional attributes';
+
+    let defaultLinkDescribed = Object.create(resultProps);
+    defaultLinkDescribed.id = 'defaultLinkDescribed';
+    defaultLinkDescribed.test = 'Links that are typed gs1:defaultLink or gs1:defaultLinkMulti SHALL also be described using a descriptive link type (section 2.5.8)';
+    defaultLinkDescribed.status = 'pass';
+    defaultLinkDescribed.msg = 'Every default link target is also given under a descriptive link type';
+
+    let ianaMediaTypes = Object.create(resultProps);
+    ianaMediaTypes.id = 'ianaMediaTypes';
+    ianaMediaTypes.test = 'If a media type is defined for a link, it SHALL be one defined by IANA (section 2.5.5)';
+    ianaMediaTypes.status = 'pass';
+    ianaMediaTypes.msg = 'All declared media types are of the form type/subtype with an IANA top-level type';
+
+    let bcp47Languages = Object.create(resultProps);
+    bcp47Languages.id = 'bcp47Languages';
+    bcp47Languages.test = 'Languages SHALL be given according to BCP 47, in an array (section 2.5.4)';
+    bcp47Languages.status = 'pass';
+    bcp47Languages.msg = 'All hreflang values are BCP 47 language tags';
+
+    for (const entry of workingLinksetObject.linkset) {
+        const describedTargets = [];
+        for (const k of Object.keys(entry)) {
+            if ((k !== 'gs1:defaultLink') && (k !== 'gs1:defaultLinkMulti') && Array.isArray(entry[k])) {
+                entry[k].forEach(lo => { if (lo && lo.href) { describedTargets.push(lo.href); } });
+            }
+        }
+        for (const k of Object.keys(entry)) {
+            if (!Array.isArray(entry[k])) { continue; }
+            for (const lo of entry[k]) {
+                if ((lo === null) || (typeof lo !== 'object')) { continue; }
+                if (k === 'gs1:defaultLink') {
+                    const extra = Object.keys(lo).filter(a => (a !== 'href') && (a !== 'title'));
+                    if (!lo.title || (extra.length > 0)) {
+                        defaultLinkAttributes.status = 'fail';
+                        defaultLinkAttributes.msg = `The default link of ${entry.anchor}` + (lo.title ? '' : ' has no title') + (extra.length > 0 ? ` has the attribute(s) ${extra.join(', ')}` : '');
+                    }
+                }
+                if (((k === 'gs1:defaultLink') || (k === 'gs1:defaultLinkMulti')) && !describedTargets.includes(lo.href)) {
+                    defaultLinkDescribed.status = 'fail';
+                    defaultLinkDescribed.msg = `${lo.href}, the ${k} of ${entry.anchor}, is not given under any descriptive link type`;
+                }
+                if (lo.type !== undefined) {
+                    const mt = String(lo.type).split(';')[0].trim().toLowerCase();
+                    const parts = mt.split('/');
+                    if ((parts.length !== 2) || !ianaTopLevelTypes.includes(parts[0]) || !/^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/.test(parts[1])) {
+                        ianaMediaTypes.status = 'fail';
+                        ianaMediaTypes.msg = `"${lo.type}" (${k} of ${entry.anchor}) is not an IANA media type`;
+                    } else if (/^(x-|x\.)/.test(parts[1]) && (ianaMediaTypes.status === 'pass')) {
+                        ianaMediaTypes.status = 'warn';
+                        ianaMediaTypes.msg = `"${lo.type}" (${k} of ${entry.anchor}) uses an unregistered (x-) subtype`;
+                    }
+                }
+                if (lo.hreflang !== undefined) {
+                    const langs = Array.isArray(lo.hreflang) ? lo.hreflang : [lo.hreflang];
+                    const bad = langs.filter(l => (typeof l !== 'string') || !bcp47RegEx.test(l));
+                    if (!Array.isArray(lo.hreflang) || (bad.length > 0)) {
+                        bcp47Languages.status = 'fail';
+                        bcp47Languages.msg = `hreflang ${JSON.stringify(lo.hreflang)} (${k} of ${entry.anchor}) ` + (bad.length > 0 ? `contains ${bad.join(', ')}, which is not a BCP 47 language tag` : 'is not an array');
+                    }
+                }
+            }
+        }
+    }
+    recordResult(defaultLinkAttributes);
+    recordResult(defaultLinkDescribed);
+    recordResult(ianaMediaTypes);
+    recordResult(bcp47Languages);
+}
 
 const testSingleLinkObject = (dl, linkType, targetURL) => {
     let loObject = Object.create(resultProps);
